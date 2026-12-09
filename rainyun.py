@@ -152,14 +152,163 @@ def check_login_status(ctx: RuntimeContext) -> bool:
 # 定位符常量化 (让维护更简单)
 XPATH_CONFIG = {
     "LOGIN_BTN": "//button[@type='submit' and contains(., '登') and contains(., '录')]",
-    "SIGN_IN_BTN": "//div[contains(@class, 'card-header') and .//span[contains(text(), '每日签到')]]//a[contains(text(), '领取奖励')]",
+    # 每日签到卡片：改版后是一整个 <button>，徽标为“去签到”/“已完成”
+    "CHECKIN_CARD": "//button[contains(@class, 'daily-check-in-task')]",
+    # 签到弹窗：改版后先选奖励，只选积分，绝不点抽奖券
+    "CHECKIN_MODAL": "//div[contains(@class, 'daily-check-in-modal')]",
+    "CHECKIN_REWARD_POINT": "//button[contains(@class, 'daily-check-in__reward') and .//span[contains(text(), '积分')]]",
+    # Cap 人机验证弹窗（改版后取代腾讯验证码）
+    "CAP_DIALOG": "//div[contains(@class, 'cap-captcha-dialog')]",
     # 验证码相关定位符统一为 (By, selector) 结构，避免 ID/XPath 混用
+    # 注意：以下腾讯验证码定位符只用于登录流程，签到流程已改用 Cap 验证
     "CAPTCHA_SUBMIT": (By.XPATH, "//div[@id='tcStatus']/div[2]/div[2]/div/div"),
     "CAPTCHA_RELOAD": (By.ID, "reload"),
     "CAPTCHA_BG": (By.ID, "slideBg"),
     "CAPTCHA_OP": (By.ID, "tcOperation"),
     "CAPTCHA_IMG_INSTRUCTION": (By.XPATH, "//div[@id='instruction']//img")
 }
+
+# Cap 验证弹窗出现后，等待签到完成的轮询上限（秒）
+CHECKIN_RESULT_TIMEOUT = 120
+
+
+def override_user_agent(driver: WebDriver) -> None:
+    """把 HeadlessChrome UA 换成普通 Chrome UA。
+
+    Cap 挑战接口会直接 403 掉 HeadlessChrome UA 的请求
+    （{"error":"Blocked"}），换成普通 UA 才能拿到 challenge。
+    用浏览器自己报的版本号拼，不硬编码版本。
+    """
+    try:
+        ua = driver.execute_script("return navigator.userAgent")
+        if "HeadlessChrome" in ua:
+            normal_ua = ua.replace("HeadlessChrome", "Chrome")
+            driver.execute_cdp_cmd("Emulation.setUserAgentOverride", {"userAgent": normal_ua})
+            logger.info("已覆盖 User-Agent（去掉 HeadlessChrome 标记）")
+    except Exception as e:
+        logger.warning(f"覆盖 User-Agent 失败（继续用默认 UA）: {e}")
+
+
+def open_earn_page(ctx: RuntimeContext) -> None:
+    """打开赚取积分页。
+
+    直接 GET 深链接偶尔会被 SPA 路由弹回 dashboard，
+    先过 dashboard 再进赚取积分页更稳；失败重试一次。
+    """
+    ctx.driver.get(build_app_url("/dashboard"))
+    time.sleep(3)
+    for attempt in (1, 2):
+        ctx.driver.get(build_app_url("/account/reward/earn"))
+        try:
+            ctx.wait.until(EC.presence_of_element_located((By.XPATH, XPATH_CONFIG["CHECKIN_CARD"])))
+            return
+        except TimeoutException:
+            if attempt == 1:
+                logger.warning("赚取积分页未加载出签到卡片，重试一次")
+                continue
+            raise Exception("赚取积分页未加载出签到卡片，可能页面结构已变更")
+
+
+def click_cap_widget(ctx: RuntimeContext) -> bool:
+    """点击 Cap 验证组件（<cap-widget> 的 shadow DOM 内按钮）。
+
+    直接点 host 元素在 headless 下经常点不到内部按钮，
+    用 JS 点 shadowRoot 里的 button；失败则退回 ActionChains 点 host。
+    """
+    clicked = ctx.driver.execute_script(
+        "var w=document.querySelector('cap-widget');"
+        "if(!w||!w.shadowRoot) return false;"
+        "var b=w.shadowRoot.querySelector('button')||w.shadowRoot.querySelector('[role=button]')||w.shadowRoot.querySelector('.captcha');"
+        "if(!b) return false; b.click(); return true;"
+    )
+    if clicked:
+        return True
+    try:
+        widget = ctx.driver.find_element(By.TAG_NAME, "cap-widget")
+        ActionChains(ctx.driver).move_to_element(widget).click().perform()
+        return True
+    except Exception as e:
+        logger.warning(f"点击 Cap 验证组件失败: {e}")
+        return False
+
+
+def wait_for_checkin_result(ctx: RuntimeContext, start_points: int) -> int:
+    """等待签到完成，返回本次获得的积分。
+
+    成功标志（二选一）：API 积分上涨，或弹窗文案出现“已领取”。
+    失败标志：出现“人机验证失败”提示，或超时。
+    """
+    deadline = time.time() + CHECKIN_RESULT_TIMEOUT
+    modal = None
+    try:
+        modal = ctx.driver.find_element(By.XPATH, XPATH_CONFIG["CHECKIN_MODAL"])
+    except Exception:
+        pass
+    while time.time() < deadline:
+        # 优先用 API 积分判断，最可靠
+        try:
+            current_points = ctx.api.get_user_points()
+            if current_points > start_points:
+                return current_points - start_points
+        except Exception:
+            pass
+        try:
+            if modal is not None and modal.is_displayed() and "已领取" in modal.text:
+                current_points = ctx.api.get_user_points()
+                return current_points - start_points
+        except Exception:
+            pass
+        try:
+            if "人机验证失败" in ctx.driver.page_source:
+                raise Exception("Cap 人机验证失败，请检查后重试")
+        except Exception as e:
+            if "Cap 人机验证失败" in str(e):
+                raise
+        time.sleep(5)
+    raise Exception(f"签到未在 {CHECKIN_RESULT_TIMEOUT} 秒内完成")
+
+
+def do_daily_checkin(ctx: RuntimeContext, start_points: int) -> int:
+    """执行每日签到，只选积分奖励。返回本次获得的积分。
+
+    新流程（2026-12-09 雨云改版）：
+    每日签到卡片 -> 弹窗选奖励（500 积分 / 抽奖券 × 1）-> 只点积分
+    -> Cap 人机验证弹窗 -> 点验证组件 -> 等积分到账。
+    已签到判断只看每日签到卡片自身的徽标/弹窗文案，
+    绝不再全页搜“已完成”（其他任务卡片全是“已完成”，会误判）。
+    """
+    open_earn_page(ctx)
+    card = ctx.wait.until(EC.presence_of_element_located((By.XPATH, XPATH_CONFIG["CHECKIN_CARD"])))
+    card_text = card.text or ""
+    if "已完成" in card_text or "已领取" in card_text:
+        logger.info("今日已签到（每日签到卡片显示已完成），跳过签到流程")
+        return 0
+
+    logger.info("点击每日签到卡片")
+    ctx.wait.until(EC.element_to_be_clickable((By.XPATH, XPATH_CONFIG["CHECKIN_CARD"]))).click()
+    modal = ctx.wait.until(EC.visibility_of_element_located((By.XPATH, XPATH_CONFIG["CHECKIN_MODAL"])))
+    modal_text = modal.text or ""
+    if "已领取" in modal_text or "明天再来" in modal_text:
+        logger.info("今日已签到（弹窗显示已领取），跳过签到流程")
+        return 0
+
+    logger.info("选择奖励：500 积分（不选抽奖券）")
+    ctx.wait.until(EC.element_to_be_clickable((By.XPATH, XPATH_CONFIG["CHECKIN_REWARD_POINT"]))).click()
+
+    try:
+        ctx.wait.until(EC.visibility_of_element_located((By.XPATH, XPATH_CONFIG["CAP_DIALOG"])), 20)
+        logger.info("出现 Cap 人机验证，正在验证")
+    except TimeoutException:
+        # 没弹验证也可能直接成功，等积分结果判定
+        logger.info("未出现 Cap 验证弹窗，直接等待签到结果")
+    else:
+        if not click_cap_widget(ctx):
+            raise Exception("无法点击 Cap 验证组件")
+        logger.info("已点击验证，等待 Cap 完成验证")
+
+    earned = wait_for_checkin_result(ctx, start_points)
+    logger.info(f"签到成功，本次获得 {earned} 积分")
+    return earned
 
 
 def do_login(ctx: RuntimeContext, user: str, pwd: str) -> bool:
@@ -526,13 +675,14 @@ def run():
         det = ddddocr.DdddOcr(det=True, show_ad=False)
         logger.info("初始化 Selenium")
         driver = init_selenium(debug=debug, linux=linux)
-        # 过 Selenium 检测
-        with open("stealth.min.js", mode="r") as f:
-            js = f.read()
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": js
-        })
         wait = WebDriverWait(driver, timeout)
+        # 注意：不要注入 stealth.min.js 之类的反检测脚本。
+        # Cap 人机验证的 instrumentation 会检测被 patch 的原生函数，
+        # 注入后验证永远超时失败（实测 2026-12-09）。
+        # 另外把 HeadlessChrome UA 换成普通 Chrome UA，否则 Cap
+        # 挑战接口直接返回 403 {"error":"Blocked"}。
+        # （登录流程的腾讯验证码处理函数 process_captcha 不受影响）
+        override_user_agent(driver)
         temp_dir = tempfile.mkdtemp(prefix="rainyun-")
         ctx = RuntimeContext(
             driver=driver,
@@ -556,49 +706,16 @@ def run():
             logger.error("登录失败，任务终止")
             return
 
-        logger.info("正在转到赚取积分页")
-        ctx.driver.get(build_app_url("/account/reward/earn"))
-
-        # 检查签到状态：使用 card-header 语义化定位，彻底消除位置依赖
-        try:
-            # 使用显示等待寻找按钮
-            earn = ctx.wait.until(EC.presence_of_element_located((By.XPATH,
-                                       "//div[contains(@class, 'card-header') and .//span[contains(text(), '每日签到')]]//a[contains(text(), '领取奖励')]")))
-            logger.info("点击赚取积分")
-            earn.click()
-        except TimeoutException:
-            # 检查是否已经签到（按钮可能显示"已领取"、"已完成"等）
-            already_signed_patterns = ['已领取', '已完成', '已签到', '明日再来']
-            page_source = ctx.driver.page_source
-            for pattern in already_signed_patterns:
-                if pattern in page_source:
-                    logger.info(f"今日已签到（检测到：{pattern}），跳过签到流程")
-                    # 使用 API 获取最新积分，稳定可靠
-                    try:
-                        current_points = ctx.api.get_user_points()
-                        earned = current_points - start_points
-                        logger.info(f"当前剩余积分: {current_points} (本次获得 {earned} 分) | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
-                    except Exception:
-                        logger.info("无法通过 API 获取当前积分信息")
-                    return
-            # 如果既没找到领取按钮，也没检测到已签到，说明页面结构可能变了
-            raise Exception("未找到签到按钮，且未检测到已签到状态，可能页面结构已变更")
-        logger.info("处理验证码")
-        ctx.driver.switch_to.frame("tcaptcha_iframe_dy")
-        if not process_captcha(ctx):
-            # 失败时尝试记录当前页面源码的关键部分，方便排查
-            logger.error(f"验证码重试次数过多，任务失败。当前页面状态: {ctx.driver.current_url}")
-            raise Exception("验证码识别重试次数过多，签到失败")
-        ctx.driver.switch_to.default_content()
+        # 每日签到（新流程：选积分奖励 + Cap 人机验证）
+        earned = do_daily_checkin(ctx, start_points)
 
         # 签到成功后，通过 API 刷新积分余额
         try:
             current_points = ctx.api.get_user_points()
-            earned = current_points - start_points
             logger.info(f"当前剩余积分: {current_points} (本次获得 {earned} 分) | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
         except Exception:
             logger.info("签到后通过 API 更新积分失败")
-        
+
         logger.info("任务执行成功！")
     except Exception as e:
         logger.error(f"脚本执行异常终止: {e}")
